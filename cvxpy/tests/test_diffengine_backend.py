@@ -16,9 +16,11 @@ limitations under the License.
 from __future__ import annotations
 
 import unittest
+from unittest.mock import PropertyMock, patch
 
 import numpy as np
 import scipy.sparse as sp
+import sparsediffpy as sd
 
 import cvxpy as cp
 import cvxpy.settings as s
@@ -34,10 +36,49 @@ from cvxpy.reductions.solvers.nlp_solvers.diff_engine.converters import (
     convert_expr,
     convert_symbolic_quad_form,
 )
+from cvxpy.reductions.solvers.nlp_solvers.diff_engine.helpers import normalize_shape
 from cvxpy.tests.base_test import BaseTest
+from cvxpy.transforms.linearize import linearize
 
 SOLVER = cp.CLARABEL
 DIFFENGINE = s.DIFFENGINE_CANON_BACKEND
+
+
+def test_smooth_expression_gradient_blocks():
+    """Linearize a vector exponential from its compiled sparse Jacobian.
+
+    Reverse variable creation order and reuse the graph at two points. Compare
+    each gradient block to CVXPY and the resulting tangent to its analytic value.
+    """
+    A = np.array([[2., -1.], [0., 3.], [-1., 1.]])
+    x, y = cp.Variable(2), cp.Variable(3)
+    expr = cp.exp(A @ x + y)
+    nodes = {v.id: sd.Variable(*normalize_shape(v.shape)) for v in (y, x)}
+    by_node = {id(nodes[v.id]): v for v in (x, y)}
+    compiled = sd.compile(convert_expr(expr, nodes, {}))
+
+    for scale in (1., -0.5):
+        x.value = scale * np.array([0.3, -0.2])
+        y.value = scale * np.array([-0.4, 0.1, 0.2])
+        for node in compiled.variables:
+            node.value = by_node[id(node)].value.reshape(node.shape, order="F")
+        jacobian = compiled.jacobian()
+        blocks = {}
+        start = 0
+        reference = expr.grad
+        for node in compiled.variables:
+            var = by_node[id(node)]
+            blocks[var] = jacobian[:, start:start + var.size].T.tocsc()
+            np.testing.assert_allclose(blocks[var].toarray(), reference[var].toarray())
+            start += var.size
+
+        with patch.object(type(expr), "grad", new_callable=PropertyMock, return_value=blocks):
+            tangent = linearize(expr)
+        dx, dy = np.array([0.2, -0.1]), np.array([-0.3, 0.4, 0.1])
+        expected = np.exp(A @ x.value + y.value) * (1 + A @ dx + dy)
+        x.value = x.value + dx
+        y.value = y.value + dy
+        np.testing.assert_allclose(tangent.value, expected)
 
 
 def test_parameterized_solver_coordinates():
